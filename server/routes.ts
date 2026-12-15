@@ -1,5 +1,6 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
+import { importMode, importSchema, importError } from "../shared/import-schema";
 import { storage } from "./storage";
 import { seedDatabase } from "./seed";
 import {
@@ -506,64 +507,23 @@ export async function registerRoutes(
     res.json(exportData);
   });
 
-  app.post("/api/import", async (req, res) => {
-    const mode = (req.query.mode as string) || "replace";
-    const data = req.body;
+  app.post("/api/import", (req, res) => {
+    const mode = importMode.safeParse(req.query.mode);
+    if (!mode.success) {
+      return res.status(400).json({ path: "mode", message: "Modus muss replace oder append sein." });
+    }
 
-    if (!data || !Array.isArray(data.areas) || !Array.isArray(data.assets) ||
-        !Array.isArray(data.holdings) || !Array.isArray(data.pricePoints)) {
-      return res.status(400).json({
-        message: "Ungültiges Format. Erwartet: { areas: [], assets: [], holdings: [], pricePoints: [] }",
-      });
+    const result = importSchema.safeParse(req.body);
+    if (!result.success) {
+      return res.status(400).json(importError(result.error));
     }
 
     try {
-      if (mode === "replace") {
-        await storage.clearAll();
-      }
-      // NOTE: id is passed through to bulkImport so it can build oldId→newId maps
-      // for re-mapping areaId/assetId/holdingId foreign keys.
-      await storage.bulkImport({
-        areas: data.areas.map((a: any) => ({
-          id: a.id,
-          name: a.name,
-          description: a.description || null,
-        })),
-        assets: data.assets.map((a: any) => ({
-          id: a.id,
-          name: a.name,
-          category: a.category || "custom",
-          symbol: a.symbol || null,
-          sourceType: a.sourceType || a.source_type || "custom_manual",
-          metadata: a.metadata || null,
-        })),
-        holdings: data.holdings.map((h: any) => ({
-          id: h.id,
-          areaId: h.areaId || h.area_id,
-          assetId: h.assetId || h.asset_id,
-          quantity: h.quantity ?? 0,
-          unit: h.unit || "Stück",
-          validFrom: h.validFrom || h.valid_from || "",
-          validTo: h.validTo || h.valid_to || null,
-        })),
-        holdingEntries: (data.holdingEntries || []).map((e: any) => ({
-          holdingId: e.holdingId || e.holding_id,
-          quantity: e.quantity,
-          validFrom: e.validFrom || e.valid_from,
-          validTo: e.validTo || e.valid_to || null,
-          note: e.note || null,
-        })),
-        pricePoints: data.pricePoints.map((pp: any) => ({
-          assetId: pp.assetId || pp.asset_id,
-          timestamp: pp.timestamp,
-          pricePerUnit: pp.pricePerUnit || pp.price_per_unit,
-          source: pp.source || "manual",
-        })),
-      });
-      res.json({ message: mode === "replace" ? "Daten erfolgreich importiert (ersetzt)" : "Daten erfolgreich hinzugefügt" });
-    } catch (err: any) {
-      res.status(500).json({ message: "Import fehlgeschlagen: " + err.message });
+      storage.bulkImport(result.data, mode.data);
+    } catch {
+      return res.status(500).json({ message: "Import fehlgeschlagen. Die Daten blieben unverändert." });
     }
+    res.json({ message: mode.data === "replace" ? "Daten erfolgreich importiert (ersetzt)" : "Daten erfolgreich hinzugefügt" });
   });
 
   return httpServer;

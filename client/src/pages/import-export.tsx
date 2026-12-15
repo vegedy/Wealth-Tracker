@@ -1,5 +1,6 @@
 import { useState, useRef } from "react";
 import { useMutation } from "@tanstack/react-query";
+import { importSchema, importError, type ImportMode } from "@shared/import-schema";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -10,7 +11,7 @@ import { Download, Upload, AlertTriangle, CheckCircle } from "lucide-react";
 
 export default function ImportExportPage() {
   const { toast } = useToast();
-  const [importMode, setImportMode] = useState<"replace" | "append">("replace");
+  const [importMode, setImportMode] = useState<ImportMode>("replace");
   const [importResult, setImportResult] = useState<{ success: boolean; message: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -36,21 +37,15 @@ export default function ImportExportPage() {
   const importMutation = useMutation({
     mutationFn: async (file: File) => {
       const text = await file.text();
-      let data: any;
+      let data: unknown;
       try {
         data = JSON.parse(text);
       } catch {
         throw new Error("Ungültige JSON-Datei.");
       }
 
-      // Validate — holdingEntries is optional (v2.0+), holdings is required
-      if (!data.areas || !data.assets || !data.holdings || !data.pricePoints) {
-        throw new Error("Ungültiges Format: areas, assets, holdings und pricePoints werden erwartet.");
-      }
-      // Warn if holdingEntries is missing (old v1 export) — import will still work
-      if (!data.holdingEntries || data.holdingEntries.length === 0) {
-        console.warn("Import: holdingEntries fehlt oder leer. Holdings werden ohne Mengen-Historie importiert.");
-      }
+      const result = importSchema.safeParse(data);
+      if (!result.success) throw new Error(importError(result.error).message);
 
       const res = await apiRequest("POST", `/api/import?mode=${importMode}`, data);
       return res.json();
@@ -109,7 +104,7 @@ export default function ImportExportPage() {
         <CardContent className="space-y-4">
           <div className="space-y-2">
             <Label className="text-sm">Importmodus</Label>
-            <Select value={importMode} onValueChange={(v) => setImportMode(v as "replace" | "append")}>
+            <Select value={importMode} onValueChange={(v) => setImportMode(v as ImportMode)}>
               <SelectTrigger className="w-64" data-testid="select-import-mode">
                 <SelectValue />
               </SelectTrigger>
@@ -166,17 +161,19 @@ export default function ImportExportPage() {
 {`{
   "version": "2.0",
   "currency": "EUR",
-  "areas": [{ "name": "...", "description": "..." }],
+  "areas": [{ "id": 1, "name": "Depot" }],
   "assets": [{
-    "name": "...",
-    "category": "stock|etf|crypto|metal|cash|custom",
+    "id": 1,
+    "name": "Alphabet",
+    "category": "stock",
     "symbol": "GOOGL",
-    "sourceType": "known_market_asset|custom_manual|cash"
+    "sourceType": "known_market_asset"
   }],
   "holdings": [{
+    "id": 1,
     "areaId": 1,
     "assetId": 1,
-    "unit": "g"
+    "unit": "Stück"
   }],
   "holdingEntries": [{
     "holdingId": 1,

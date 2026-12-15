@@ -1,3 +1,4 @@
+import type { ImportData, ImportMode } from "../shared/import-schema";
 import {
   type User, type InsertUser, users,
   type Area, type InsertArea, areas,
@@ -157,14 +158,7 @@ export interface IStorage {
 
   // Bulk ops for import/export
   getAllPricePoints(): Promise<PricePoint[]>;
-  clearAll(): Promise<void>;
-  bulkImport(data: {
-    areas: InsertArea[];
-    assets: InsertAsset[];
-    holdings: InsertHolding[];
-    holdingEntries: InsertHoldingEntry[];
-    pricePoints: InsertPricePoint[];
-  }): Promise<void>;
+  bulkImport(data: ImportData, mode: ImportMode): void;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -314,69 +308,55 @@ export class DatabaseStorage implements IStorage {
     return db.select().from(pricePoints).orderBy(asc(pricePoints.timestamp)).all();
   }
 
-  async clearAll() {
-    db.delete(holdingEntries).run();
-    db.delete(pricePoints).run();
-    db.delete(holdings).run();
-    db.delete(assets).run();
-    db.delete(areas).run();
-  }
+  bulkImport(data: ImportData, mode: ImportMode) {
+    // better-sqlite3 commits when this synchronous callback returns.
+    db.transaction(tx => {
+      if (mode === "replace") {
+        tx.delete(holdingEntries).run();
+        tx.delete(pricePoints).run();
+        tx.delete(holdings).run();
+        tx.delete(assets).run();
+        tx.delete(areas).run();
+      }
 
-  async bulkImport(data: {
-    areas: (InsertArea & { id?: number })[];
-    assets: (InsertAsset & { id?: number })[];
-    holdings: (InsertHolding & { id?: number })[];
-    holdingEntries: InsertHoldingEntry[];
-    pricePoints: InsertPricePoint[];
-  }) {
-    const ts = now();
+      const ts = now();
+      const areaIds = new Map<number, number>();
+      const assetIds = new Map<number, number>();
+      const holdingIds = new Map<number, number>();
 
-    // ── Step 1: Insert areas, build oldId → newId map ──
-    const areaIdMap = new Map<number, number>();
-    for (const a of data.areas) {
-      const oldId = a.id;
-      const { id: _id, ...rest } = a as any;
-      const inserted = db.insert(areas).values({ ...rest, createdAt: ts, updatedAt: ts }).returning().get();
-      if (oldId != null) areaIdMap.set(oldId, inserted.id);
-    }
+      // Never resolve a reference against a pre-existing row in append mode.
+      function lookup(ids: Map<number, number>, oldId: number) {
+        const newId = ids.get(oldId);
+        if (newId === undefined) throw new Error("Unresolved import reference");
+        return newId;
+      }
 
-    // ── Step 2: Insert assets, build oldId → newId map ──
-    const assetIdMap = new Map<number, number>();
-    for (const a of data.assets) {
-      const oldId = (a as any).id;
-      const { id: _id, ...rest } = a as any;
-      const inserted = db.insert(assets).values({ ...rest, createdAt: ts, updatedAt: ts }).returning().get();
-      if (oldId != null) assetIdMap.set(oldId, inserted.id);
-    }
-
-    // ── Step 3: Insert holdings (re-map areaId + assetId), build oldId → newId map ──
-    const holdingIdMap = new Map<number, number>();
-    for (const h of data.holdings) {
-      const oldId = (h as any).id;
-      const { id: _id, ...rest } = h as any;
-      const newAreaId = areaIdMap.get(rest.areaId) ?? rest.areaId;
-      const newAssetId = assetIdMap.get(rest.assetId) ?? rest.assetId;
-      const inserted = db.insert(holdings).values({
-        ...rest,
-        areaId: newAreaId,
-        assetId: newAssetId,
-        createdAt: ts,
-        updatedAt: ts,
-      }).returning().get();
-      if (oldId != null) holdingIdMap.set(oldId, inserted.id);
-    }
-
-    // ── Step 4: Insert holdingEntries (re-map holdingId) ──
-    for (const e of data.holdingEntries || []) {
-      const newHoldingId = holdingIdMap.get(e.holdingId) ?? e.holdingId;
-      db.insert(holdingEntries).values({ ...e, holdingId: newHoldingId, createdAt: ts }).run();
-    }
-
-    // ── Step 5: Insert pricePoints (re-map assetId) ──
-    for (const pp of data.pricePoints) {
-      const newAssetId = assetIdMap.get(pp.assetId) ?? pp.assetId;
-      db.insert(pricePoints).values({ ...pp, assetId: newAssetId, createdAt: ts }).run();
-    }
+      for (const { id, ...area } of data.areas) {
+        const row = tx.insert(areas).values({ ...area, createdAt: ts, updatedAt: ts }).returning().get();
+        if (id !== undefined) areaIds.set(id, row.id);
+      }
+      for (const { id, ...asset } of data.assets) {
+        const row = tx.insert(assets).values({ ...asset, createdAt: ts, updatedAt: ts }).returning().get();
+        if (id !== undefined) assetIds.set(id, row.id);
+      }
+      for (const { id, areaId, assetId, ...holding } of data.holdings) {
+        const row = tx.insert(holdings).values({
+          ...holding, areaId: lookup(areaIds, areaId), assetId: lookup(assetIds, assetId),
+          createdAt: ts, updatedAt: ts,
+        }).returning().get();
+        if (id !== undefined) holdingIds.set(id, row.id);
+      }
+      for (const { id, holdingId, ...entry } of data.holdingEntries) {
+        tx.insert(holdingEntries).values({
+          ...entry, holdingId: lookup(holdingIds, holdingId), createdAt: ts,
+        }).run();
+      }
+      for (const { id, assetId, ...price } of data.pricePoints) {
+        tx.insert(pricePoints).values({
+          ...price, assetId: lookup(assetIds, assetId), createdAt: ts,
+        }).run();
+      }
+    });
   }
 
   // ── Settings ──────────────────────────────────────────────────────────
