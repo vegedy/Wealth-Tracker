@@ -98,12 +98,12 @@ try {
     for (const h of existingHoldings) {
       insert.run(h.id, h.quantity, h.valid_from || "", h.valid_to || null, "Migriert aus Legacy-Daten", ts);
     }
-    console.log(`✓ Migrated ${existingHoldings.length} legacy holdings to holding_entries`);
+    console.log("Legacy holdings migrated");
   }
 } catch (e: any) {
   // Table might not exist yet — that's fine, will be created above
   if (!e.message?.includes("no such table")) {
-    console.warn("Migration warning:", e.message);
+    console.warn("Legacy holding migration failed");
   }
 }
 

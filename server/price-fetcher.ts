@@ -24,10 +24,23 @@ type FxHistory = ReadonlyMap<string, number>;
 
 let yahooFinance: InstanceType<typeof import("yahoo-finance2").default>;
 
-async function getYahooFinance() {
+export async function getYahooFinance() {
   if (!yahooFinance) {
     const { default: YahooFinance } = await import("yahoo-finance2");
-    yahooFinance = new YahooFinance();
+    yahooFinance = new YahooFinance({
+      // Validation diagnostics can contain the entire provider response.
+      validation: { logErrors: false, logOptionsErrors: false },
+      fetch: async (input, init) => {
+        const response = await fetch(input, init);
+        // yahoo-finance2 otherwise prints the request URL (including ticker)
+        // for HTTP errors without a structured Yahoo error. Allow redirects.
+        if (response.status >= 400) {
+          await response.body?.cancel();
+          throw new Error(`Yahoo Finance HTTP ${response.status}`);
+        }
+        return response;
+      },
+    });
   }
   return yahooFinance;
 }
