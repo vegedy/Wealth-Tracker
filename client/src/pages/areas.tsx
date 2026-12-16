@@ -21,7 +21,7 @@ import {
   PieChart, Pie, Cell, Tooltip as RechartsTooltip, ResponsiveContainer, Legend
 } from "recharts";
 import { isEntryActiveOnDate } from "@shared/holding-entry";
-import type { Area, Asset, Holding, HoldingEntry } from "@shared/schema";
+import type { Area, Asset, Holding, HoldingEntry, PriceFetchResult } from "@shared/schema";
 
 const CHART_COLORS = [
   "hsl(183, 55%, 42%)", "hsl(20, 60%, 55%)", "hsl(188, 55%, 38%)",
@@ -1048,6 +1048,8 @@ function HoldingCard({
 }
 
 // ─── Price Points Tab ────────────────────────────────────────────────
+type AssetPriceResult = PriceFetchResult & { assetName: string };
+
 function PricePointsTab({ assets, priceStatus }: { assets?: Asset[]; priceStatus?: PriceStatus[] }) {
   const { toast } = useToast();
   const [assetId, setAssetId] = useState("");
@@ -1090,42 +1092,35 @@ function PricePointsTab({ assets, priceStatus }: { assets?: Asset[]; priceStatus
     },
   });
 
-  const fetchAllMutation = useMutation({
-    mutationFn: async () => {
-      const res = await apiRequest("POST", "/api/prices/fetch-all");
-      return res.json();
+  const fetchPrices = useMutation({
+    mutationFn: async (target: number | "fetch-all" | "refetch-all"): Promise<AssetPriceResult[]> => {
+      if (typeof target === "number") {
+        const res = await apiRequest("POST", `/api/prices/fetch/${target}`);
+        const assetName = assets?.find(asset => asset.id === target)?.name ?? `Asset #${target}`;
+        return [{ assetName, ...await res.json() }];
+      }
+      const res = await apiRequest("POST", `/api/prices/${target}`);
+      return (await res.json()).results;
     },
-    onSuccess: (data: any) => {
+    onSuccess: results => {
       queryClient.invalidateQueries({ queryKey: ["/api/price-points/asset"] });
       queryClient.invalidateQueries({ queryKey: ["/api/prices/status"] });
       queryClient.invalidateQueries({ queryKey: ["/api/timeseries"] });
-      const fetched = data?.results?.filter((r: any) => r.added > 0) ?? [];
-      const errors = data?.results?.filter((r: any) => r.error) ?? [];
-      if (fetched.length > 0) {
-        toast({ title: "Preise aktualisiert", description: fetched.map((r: any) => `${r.assetName}: +${r.added}`).join(", ") });
-      } else if (errors.length > 0) {
-        toast({ title: "Fehler beim Abrufen", description: errors.map((r: any) => `${r.assetName}: ${r.error}`).join("; "), variant: "destructive" });
-      } else {
-        toast({ title: "Preise bereits aktuell" });
-      }
+      queryClient.invalidateQueries({
+        predicate: ({ queryKey }) => String(queryKey[0]).startsWith("/api/distribution/"),
+      });
+      const added = results.reduce((sum, r) => sum + r.added, 0);
+      const updated = results.reduce((sum, r) => sum + (r.updated ?? 0), 0);
+      const incomplete = results.some(r => r.error || r.missingFxDays?.length);
+      toast({
+        title: incomplete ? "Kursabruf unvollständig" : added || updated ? "Preise aktualisiert" : "Preise bereits aktuell",
+        description: `${added} neue und ${updated} geänderte Preispunkte`,
+      });
     },
     onError: () => toast({ title: "Fehler", description: "Preise konnten nicht abgerufen werden.", variant: "destructive" }),
   });
 
-  const fetchSingleMutation = useMutation({
-    mutationFn: async (id: number) => {
-      const res = await apiRequest("POST", `/api/prices/fetch/${id}`);
-      return res.json();
-    },
-    onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/price-points/asset", assetId] });
-      queryClient.invalidateQueries({ queryKey: ["/api/prices/status"] });
-      if (data.added > 0) toast({ title: "Preise abgerufen", description: `${data.added} neue Preispunkte hinzugefügt` });
-      else if (data.error) toast({ title: "Fehler", description: data.error, variant: "destructive" });
-      else toast({ title: "Bereits aktuell" });
-    },
-  });
-
+  const warnings = fetchPrices.data?.filter(r => r.error || r.missingFxDays?.length) ?? [];
   const missingPriceAssets = priceStatus?.filter(s => s.sourceType === "known_market_asset" && !s.hasPriceData) ?? [];
 
   return (
@@ -1136,12 +1131,37 @@ function PricePointsTab({ assets, priceStatus }: { assets?: Asset[]; priceStatus
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex items-center gap-3 flex-wrap">
-            <Button onClick={() => fetchAllMutation.mutate()} disabled={fetchAllMutation.isPending} data-testid="button-fetch-all-prices">
-              <RefreshCw className={`h-4 w-4 mr-2 ${fetchAllMutation.isPending ? "animate-spin" : ""}`} />
-              {fetchAllMutation.isPending ? "Wird abgerufen..." : "Alle Preise aktualisieren"}
+            <Button onClick={() => fetchPrices.mutate("fetch-all")} disabled={fetchPrices.isPending} data-testid="button-fetch-all-prices">
+              <RefreshCw className={`h-4 w-4 mr-2 ${fetchPrices.isPending && fetchPrices.variables === "fetch-all" ? "animate-spin" : ""}`} />
+              Alle Preise aktualisieren
             </Button>
-            <span className="text-xs text-muted-foreground">Ruft aktuelle Kurse für alle Marktpreis-Assets via Yahoo Finance ab.</span>
+            <Button variant="outline" onClick={() => fetchPrices.mutate("refetch-all")} disabled={fetchPrices.isPending} data-testid="button-refetch-all-prices">
+              <History className="h-4 w-4 mr-2" />
+              {fetchPrices.isPending && fetchPrices.variables === "refetch-all" ? "Wird neu geladen…" : "Letzte 365 Tage neu laden"}
+            </Button>
           </div>
+          <p className="text-xs text-muted-foreground">
+            „Aktualisieren“ ergänzt neue Kurse. „Neu laden“ aktualisiert auch ältere Yahoo-Preise und rechnet USD zum jeweiligen Tageskurs in EUR um. Manuelle Preise bleiben erhalten.
+          </p>
+          {warnings.length > 0 && (
+            <div role="status" className="rounded-md border border-yellow-500/30 bg-yellow-500/10 p-3 text-sm space-y-2">
+              <p className="font-medium">Beim letzten Abruf konnten einige Kurse nicht aktualisiert werden.</p>
+              {warnings.map(({ assetName, error, missingFxDays }, index) => (
+                <div key={index}>
+                  <span className="font-medium">{assetName}</span>{error && ` · ${error}`}
+                  {missingFxDays?.length ? (
+                    <details>
+                      <summary className="cursor-pointer">Fehlender EUR/USD-Kurs an {missingFxDays.length} {missingFxDays.length === 1 ? "Tag" : "Tagen"}</summary>
+                      <p className="text-xs mt-1">{missingFxDays.map(formatDate).join(", ")}</p>
+                    </details>
+                  ) : null}
+                </div>
+              ))}
+              {warnings.some(r => r.missingFxDays?.length) && (
+                <p className="text-xs">An Tagen ohne Wechselkurs bleiben vorhandene Preise unverändert. Es werden keine Schätzwerte gespeichert.</p>
+              )}
+            </div>
+          )}
           {missingPriceAssets.length > 0 && (
             <div className="flex items-start gap-2 p-3 rounded-md bg-yellow-500/10 border border-yellow-500/20">
               <AlertTriangle className="h-4 w-4 text-yellow-500 mt-0.5 flex-shrink-0" />
@@ -1168,8 +1188,8 @@ function PricePointsTab({ assets, priceStatus }: { assets?: Asset[]; priceStatus
                         : <span className="text-xs text-yellow-600 dark:text-yellow-400">Keine Daten</span>
                     }
                     {s.sourceType === "known_market_asset" && (
-                      <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => fetchSingleMutation.mutate(s.assetId)} disabled={fetchSingleMutation.isPending} data-testid={`button-fetch-price-${s.assetId}`}>
-                        <RefreshCw className={`h-3 w-3 ${fetchSingleMutation.isPending ? "animate-spin" : ""}`} />
+                      <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => fetchPrices.mutate(s.assetId)} disabled={fetchPrices.isPending} aria-label={`Preise für ${s.assetName} aktualisieren`} data-testid={`button-fetch-price-${s.assetId}`}>
+                        <RefreshCw className={`h-3 w-3 ${fetchPrices.isPending && fetchPrices.variables === s.assetId ? "animate-spin" : ""}`} />
                       </Button>
                     )}
                   </div>

@@ -114,17 +114,115 @@ test("invalid or unusable responses never cause a partial write", async t => {
   }
 });
 
-test("unavailable exchange rates preserve the original EUR value", async t => {
+test("USD history uses the trading day's EURUSD close, independent of today's rate", async t => {
   const asset = await market("USDTEST");
+  // The old spot-rate conversion would have stored 120 / 1.5 = 80.
+  await save(asset.id, "2026-03-02", 80);
+  let today = 1.5;
+  const spot = t.mock.method(YahooFinance.prototype, "quote", async () => ({ regularMarketPrice: today }));
+  const chart = t.mock.method(YahooFinance.prototype, "chart", async (ticker: string) => {
+    if (ticker === "EURUSD=X") return { quotes: [
+      quote("2026-03-10", today), quote("2026-03-03", 1), quote("2026-03-02", 1.2),
+    ] };
+    return { quotes: [
+      { date: new Date("2026-03-02T14:30:00Z"), close: 120 },
+      quote("2026-03-03", 120),
+    ] };
+  });
+
+  assert.deepEqual((await refresh())[0], { assetName: asset.name, added: 1, updated: 1 });
+  const original = await storage.getPricePointsByAsset(asset.id);
+  assert.deepEqual(original.map(p => p.pricePerUnit), [100, 120]);
+  assert.equal(chart.mock.calls[1].arguments[0], "EURUSD=X");
+  assert.equal(chart.mock.calls[1].arguments[1].interval, "1d");
+  today = 0.9;
+  assert.deepEqual((await refresh())[0], { assetName: asset.name, added: 0, updated: 0 });
+  assert.deepEqual(await storage.getPricePointsByAsset(asset.id), original);
+  assert.equal(spot.mock.callCount(), 0);
+});
+
+test("a batch shares one FX series and a later refresh can fill earlier gaps", async t => {
+  const first = await market("AAPL");
+  const second = await market("MSFT");
+  let requests = 0;
+  t.mock.method(YahooFinance.prototype, "chart", async (ticker: string) => {
+    if (ticker !== "EURUSD=X") return { quotes: [quote("2026-03-02", 120), quote("2026-03-03", 120)] };
+    requests++;
+    return { quotes: [quote("2026-03-02", requests === 1 ? null : 1.2), quote("2026-03-03", 1)] };
+  });
+  const initial = await refresh("fetch-all");
+  assert.equal(requests, 1);
+  assert.deepEqual(initial.map((r: { missingFxDays: string[] }) => r.missingFxDays), [["2026-03-02"], ["2026-03-02"]]);
+  const repaired = await refresh();
+  assert.equal(requests, 2);
+  for (const [index, asset] of Array.from([first, second].entries())) {
+    assert.deepEqual(repaired[index], { assetName: asset.name, added: 1, updated: 0 });
+    assert.deepEqual((await storage.getPricePointsByAsset(asset.id)).map(p => p.pricePerUnit), [100, 120]);
+  }
+});
+
+test("missing and invalid FX days are reported, never filled from a different day", async t => {
+  const asset = await market("BTC-USD");
+  const original = await save(asset.id, "2026-03-07", 99);
+  const manual = await save(asset.id, "2026-03-06", 11, "manual");
+  const days = ["2026-03-04", "2026-03-05", "2026-03-06", "2026-03-07", "2026-03-08", "2026-03-09"];
+  t.mock.method(YahooFinance.prototype, "chart", async (ticker: string) => ({
+    quotes: ticker === "EURUSD=X" ? [
+      quote(days[0], NaN), quote(days[1], 0), quote(days[2], 1.2),
+      quote(days[4], null), quote(days[5], -1),
+    ] : days.map(day => quote(day, 120)),
+  }));
+  const [result] = await refresh();
+  assert.deepEqual(result, {
+    assetName: asset.name, added: 1, updated: 0,
+    missingFxDays: [days[0], days[1], days[3], days[4], days[5]],
+  });
+  const rows = await storage.getAllPricePoints();
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.find(p => p.id === original.id), original);
+  assert.deepEqual(rows.find(p => p.id === manual.id), manual);
+  assert.equal(rows.find(p => p.id !== original.id && p.id !== manual.id)?.pricePerUnit, 100);
+});
+
+test("FX outage or empty history preserves old prices and does not block EUR assets", async t => {
+  const asset = await market("USDTEST");
+  const eur = await market("SAP.DE");
   const original = await save(asset.id, "2026-03-02", 10);
-  t.mock.method(YahooFinance.prototype, "chart", async () => ({ quotes: [quote("2026-03-02", 120)] }));
-  let rate = 0;
-  t.mock.method(YahooFinance.prototype, "quote", async () => ({ regularMarketPrice: rate }));
-  assert.ok((await refresh())[0].error);
-  assert.deepEqual(await storage.getAllPricePoints(), [original]);
-  rate = 1.2;
-  assert.equal((await refresh())[0].updated, 1);
-  assert.equal((await storage.getAllPricePoints())[0].pricePerUnit, 100);
+  let offline = true;
+  t.mock.method(YahooFinance.prototype, "chart", async (ticker: string) => {
+    if (ticker !== "EURUSD=X") return { quotes: [quote("2026-03-02", 120)] };
+    if (offline) throw new Error("offline");
+    return { quotes: [] };
+  });
+  for (const unavailable of [true, false]) {
+    offline = unavailable;
+    const [failure, success] = await refresh();
+    assert.match(failure.error, /EUR\/USD/);
+    assert.deepEqual(failure.missingFxDays, ["2026-03-02"]);
+    assert.equal(success.error, undefined);
+    assert.deepEqual(await storage.getPricePointsByAsset(asset.id), [original]);
+    assert.deepEqual((await storage.getPricePointsByAsset(eur.id)).map(p => p.pricePerUnit), [120]);
+  }
+});
+
+test("incremental gold conversion respects the FX trading date across daylight saving time", async t => {
+  const asset = await market("XAU");
+  await save(asset.id, "2025-06-01", 90);
+  const chart = t.mock.method(YahooFinance.prototype, "chart", async (ticker: string) => {
+    if (ticker === "GC=F") return { quotes: [quote("2025-06-02", 120 * 31.1035)] };
+    return {
+      meta: { exchangeTimezoneName: "Europe/London" },
+      quotes: [
+        { date: new Date("2025-06-01T23:00:00Z"), close: 1.2 },
+        { date: new Date("2025-06-02T23:00:00Z"), close: 1 },
+      ],
+    };
+  });
+  const response = await fetch(base + "fetch/" + asset.id, { method: "POST" });
+  assert.deepEqual(await response.json(), { added: 1, updated: 0 });
+  assert.equal(chart.mock.calls[0].arguments[1].period1, "2025-06-02");
+  assert.equal(chart.mock.calls[1].arguments[1].period1, "2025-06-01");
+  assert.deepEqual((await storage.getPricePointsByAsset(asset.id)).map(p => p.pricePerUnit), [90, 100]);
 });
 
 test("a failed insert rolls back updates for that asset and allows the next asset to succeed", async t => {
