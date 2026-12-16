@@ -13,7 +13,7 @@ import {
   generateDateRange,
   type AreaTimeSeries,
 } from "./timeseries";
-import { fetchAllMarketPrices, fetchPricesForAsset } from "./price-fetcher";
+import { fetchAllMarketPrices, fetchPricesForAsset, getYahooFinance } from "./price-fetcher";
 import type { Asset, Holding, HoldingEntry, PricePoint } from "../shared/schema";
 
 export async function registerRoutes(
@@ -25,20 +25,12 @@ export async function registerRoutes(
 
   // Fetch market prices in background (non-blocking)
   fetchAllMarketPrices()
-    .then((r) => {
-      const fetched = r.results.filter((x) => x.added > 0);
-      if (fetched.length > 0) {
-        console.log(`✓ Market prices updated: ${fetched.map((x) => `${x.assetName} (+${x.added})`).join(", ")}`);
-      }
-      for (const { assetName, missingFxDays } of r.results) {
-        if (missingFxDays) console.warn(`${assetName}: EUR/USD fehlt für ${missingFxDays.join(", ")}`);
-      }
-      const errors = r.results.filter((x) => x.error);
-      if (errors.length > 0) {
-        console.warn(`⚠ Price fetch errors: ${errors.map((x) => `${x.assetName}: ${x.error}`).join(", ")}`);
-      }
+    .then(({ results }) => {
+      if (results.some(r => r.added || r.updated)) console.log("Market prices updated");
+      if (results.some(r => r.missingFxDays?.length)) console.warn("Missing EUR/USD rates");
+      if (results.some(r => r.error)) console.warn("Market price update incomplete");
     })
-    .catch((err) => console.warn("Market price fetch failed:", err?.message));
+    .catch(() => console.warn("Market price fetch failed"));
 
   // ═══════════════════════════════════════════════════════════════════
   // Areas CRUD
@@ -86,9 +78,7 @@ export async function registerRoutes(
       return res.status(400).json({ error: "Kein Symbol angegeben" });
     }
     try {
-      const mod = await import("yahoo-finance2");
-      const YahooFinance = mod.default || mod;
-      const yf = typeof YahooFinance === "function" ? new YahooFinance() : YahooFinance;
+      const yf = await getYahooFinance();
 
       // Normalise precious metal symbols to their futures tickers
       const sym = symbol.toUpperCase();
@@ -132,9 +122,8 @@ export async function registerRoutes(
       }
 
       return res.json({ valid: false, error: `Symbol "${symbol}" nicht gefunden` });
-    } catch (err: any) {
-      console.error("Ticker-Lookup error:", err?.message);
-      return res.status(502).json({ valid: false, error: `Yahoo Finance Fehler: ${err?.message || "Unbekannt"}` });
+    } catch {
+      return res.status(502).json({ valid: false, error: "Yahoo Finance nicht verfügbar" });
     }
   });
 

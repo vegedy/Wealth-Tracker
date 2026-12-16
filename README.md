@@ -78,7 +78,7 @@ Beim ersten Abruf werden bis zu 365 Tage historische Tagesdaten geladen. Danach 
 
 Für USD-Preise teilt der Server den Schlusskurs durch den EUR/USD-Schlusskurs (`EURUSD=X`, USD je EUR) desselben Tages. Der Handelstag des Wechselkurses richtet sich nach der von Yahoo gemeldeten Börsenzeitzone. Fehlt diese Angabe, gilt UTC. Bei 120 USD und Tageskursen von 1,20 bzw. 1,00 ergeben sich 100 EUR bzw. 120 EUR.
 
-Fehlt für einen Tag ein gültiger Wechselkurs, etwa am Wochenende bei Kryptowährungen, überspringt der Server diesen Tag. Er übernimmt weder den heutigen Kurs noch einen Kurs von einem Nachbartag. Vorhandene Preise bleiben erhalten. Die API nennt die betroffenen Tage je Asset in `missingFxDays` (YYYY-MM-DD). Der Tab „Preise“ zeigt sie nach einem manuellen Abruf an, beim Serverstart erscheinen sie im Log. Die Diagramme interpolieren weiterhin zwischen gespeicherten Preispunkten.
+Fehlt für einen Tag ein gültiger Wechselkurs, etwa am Wochenende bei Kryptowährungen, überspringt der Server diesen Tag. Er übernimmt weder den heutigen Kurs noch einen Kurs von einem Nachbartag. Vorhandene Preise bleiben erhalten. Die API nennt die betroffenen Tage je Asset in `missingFxDays` (YYYY-MM-DD). Der Tab „Preise“ zeigt sie nach einem manuellen Abruf an, beim Serverstart erscheint im Log nur ein allgemeiner Hinweis auf fehlende Wechselkurse. Die Diagramme interpolieren weiterhin zwischen gespeicherten Preispunkten.
 
 Mit „Letzte 365 Tage neu laden“ können auch ältere USD-Umrechnungen korrigiert und Lücken bei später verfügbaren Wechselkursen gefüllt werden. Ein vollständiger Neuabruf (`refetch-all`) prüft die letzten 365 Tage erneut. Pro Asset aktualisiert der Server nur Yahoo-Kurse für UTC-Tage, für die ein gültiger Schlusskurs vorliegt. Manuelle Preise, ältere Kurse und Tage ohne neuen Kurs bleiben erhalten. Bei einem Fehler bleiben alle Kurse des betroffenen Assets unverändert. Der Abruf der übrigen Assets läuft weiter.
 
@@ -148,6 +148,12 @@ Die App startet auf `http://localhost:5000`. Beim ersten Start werden automatisc
 
 **Hinweis**: yahoo-finance2 v3 empfiehlt Node.js >= 22. Mit Node.js 20 funktioniert es ebenfalls, es erscheint lediglich eine Warnung.
 
+## Serverprotokolle
+
+Für API-Aufrufe protokolliert der Server Zeitstempel, HTTP-Methode, Routenvorlage, Status und Dauer. Bei einem Abbruch steht anstelle des Status `aborted`. Vor der Routenzuordnung, etwa bei ungültigem JSON, verwendet der Server `/api/*`.
+
+Der Server schreibt keine Anfrage- oder Antwortinhalte, konkreten Pfadparameter, Query-Strings oder Fehlerobjekte ins API-Protokoll. Der Export enthält weiterhin alle Portfoliodaten. Bereits bestehende Protokolle bleiben unverändert.
+
 ## Seed-Daten
 
 Die App kommt mit Beispieldaten:
@@ -210,6 +216,7 @@ wealth-tracker/
 │   │   └── ui/              # shadcn/ui Komponenten
 │   └── index.css            # Dark/Light Theme (Finance)
 ├── server/
+│   ├── api.ts               # Express-Middleware und Fehlerbehandlung
 │   ├── routes.ts            # API-Routen
 │   ├── storage.ts           # Datenbank-Layer (Drizzle ORM)
 │   ├── timeseries.ts        # Zeitreihen, Interpolation, Prozente
