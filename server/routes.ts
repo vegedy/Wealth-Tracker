@@ -427,15 +427,8 @@ export async function registerRoutes(
     res.json(result);
   });
 
-  // Wipe all price points for all known_market_assets and re-fetch from scratch.
   app.post("/api/prices/refetch-all", async (_req, res) => {
-    const allAssets = await storage.getAllAssets();
-    const marketAssets = allAssets.filter(a => a.sourceType === "known_market_asset");
-    for (const asset of marketAssets) {
-      await storage.deletePricePointsByAsset(asset.id);
-    }
-    const result = await fetchAllMarketPrices();
-    res.json(result);
+    res.json(await fetchAllMarketPrices("full"));
   });
 
   app.post("/api/prices/fetch/:assetId", async (req, res) => {

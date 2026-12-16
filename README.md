@@ -75,7 +75,9 @@ Preise werden automatisch über die Yahoo Finance API abgerufen:
 | Silber (pro g) | XAG | XAG | SI=F ÷ 31.1035, USD→EUR |
 | Krypto | Ticker-USD | BTC-USD | USD→EUR |
 
-Beim ersten Abruf werden bis zu 1 Jahr historische Tagesdaten geladen. Danach werden nur neue Tage nachgeholt.
+Beim ersten Abruf werden bis zu 365 Tage historische Tagesdaten geladen. Danach werden nur neue Tage nachgeholt.
+
+Ein vollständiger Neuabruf (`refetch-all`) prüft die letzten 365 Tage erneut. Pro Asset aktualisiert der Server nur Yahoo-Kurse für UTC-Tage, für die ein gültiger Schlusskurs vorliegt. Manuelle Preise, ältere Kurse und Tage ohne neuen Kurs bleiben erhalten. Bei einem Fehler bleiben alle Kurse des betroffenen Assets unverändert. Der Abruf der übrigen Assets läuft weiter.
 
 ## Interpolationslogik
 
@@ -176,6 +178,7 @@ Manuelle Preishistorie für 6 Monate (Oktober 2025 – März 2026) + automatisch
 
 ### Preisabruf
 - `POST /api/prices/fetch-all` — Alle Marktpreise aktualisieren
+- `POST /api/prices/refetch-all` — Marktpreise der letzten 365 Tage erneut abrufen. Das Ergebnis enthält je Asset die Anzahl neuer (`added`) und geänderter (`updated`) Kurse oder einen Fehler (`error`).
 - `POST /api/prices/fetch/:assetId` — Preise für ein einzelnes Asset abrufen
 - `GET /api/prices/status` — Preisstatus aller Assets (Anzahl Punkte, letzter Preis, etc.)
 

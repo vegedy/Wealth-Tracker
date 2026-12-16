@@ -17,29 +17,18 @@
  * - SI=F → Silver futures in USD per troy oz
  */
 
-import { storage } from "./storage";
+import { storage, type DailyPrice } from "./storage";
 import type { Asset } from "../shared/schema";
 
-// Dynamic import for yahoo-finance2 v3 (ESM module, requires instantiation)
-let yahooFinance: any = null;
+type FetchMode = "incremental" | "full";
+type FetchResult = { added: number; updated?: number; error?: string };
+
+let yahooFinance: InstanceType<typeof import("yahoo-finance2").default>;
 
 async function getYahooFinance() {
   if (!yahooFinance) {
-    try {
-      const mod = await import("yahoo-finance2");
-      const YahooFinance = mod.default || mod;
-      // v3 requires instantiation with `new`
-      if (typeof YahooFinance === "function") {
-        yahooFinance = new YahooFinance();
-      } else if (YahooFinance.YahooFinance) {
-        yahooFinance = new YahooFinance.YahooFinance();
-      } else {
-        yahooFinance = YahooFinance;
-      }
-    } catch (err) {
-      console.error("Failed to load yahoo-finance2:", err);
-      throw err;
-    }
+    const { default: YahooFinance } = await import("yahoo-finance2");
+    yahooFinance = new YahooFinance();
   }
   return yahooFinance;
 }
@@ -76,30 +65,13 @@ function getYahooTicker(asset: Asset): { ticker: string; divisor: number; needsE
   return { ticker: sym, divisor: 1, needsEurConversion: true };
 }
 
-/**
- * Fetch current EUR/USD exchange rate.
- * EURUSD=X returns how many USD per 1 EUR (e.g. 1.08).
- * To convert a USD price to EUR: price_usd / eurUsdRate
- */
-async function fetchEurUsdRate(): Promise<number> {
-  try {
-    const yf = await getYahooFinance();
-    const quote = await yf.quote("EURUSD=X");
-    return quote?.regularMarketPrice || 1.08; // fallback
-  } catch {
-    console.warn("Could not fetch EUR/USD rate, using fallback 1.08");
-    return 1.08;
-  }
-}
+const DAY_MS = 86_400_000;
 
-/**
- * Fetch historical prices for a single asset and store as PricePoints.
- * Returns the number of new price points added.
- */
-export async function fetchPricesForAsset(asset: Asset): Promise<{ added: number; error?: string }> {
-  if (asset.sourceType !== "known_market_asset") {
-    return { added: 0 };
-  }
+export async function fetchPricesForAsset(
+  asset: Asset,
+  mode: FetchMode = "incremental",
+): Promise<FetchResult> {
+  if (asset.sourceType !== "known_market_asset") return { added: 0 };
 
   const mapping = getYahooTicker(asset);
   if (!mapping) {
@@ -107,81 +79,64 @@ export async function fetchPricesForAsset(asset: Asset): Promise<{ added: number
   }
 
   try {
+    const latest = mode === "incremental" ? await storage.getLatestPricePoint(asset.id) : undefined;
+    const now = Date.now();
+    const start = latest ? Date.parse(latest.timestamp) + DAY_MS : now - 365 * DAY_MS;
+    const period1 = new Date(start).toISOString().slice(0, 10);
+    const period2 = new Date(now).toISOString().slice(0, 10);
+    if (period1 >= period2) return { added: 0 };
+
     const yf = await getYahooFinance();
-
-    // Determine date range: from last known price point, or 1 year ago
-    const existingPoints = await storage.getPricePointsByAsset(asset.id);
-    const lastTimestamp = existingPoints.length > 0
-      ? existingPoints[existingPoints.length - 1].timestamp
-      : null;
-
-    const period1 = lastTimestamp
-      ? new Date(new Date(lastTimestamp).getTime() + 86400000).toISOString().slice(0, 10) // day after last
-      : new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10); // 1 year ago
-
-    const period2 = new Date().toISOString().slice(0, 10);
-
-    // Skip if we're already up to date
-    if (period1 >= period2) {
-      return { added: 0 };
-    }
-
-    // Fetch historical data
-    const result = await yf.chart(mapping.ticker, {
-      period1,
-      period2,
-      interval: "1d",
-    });
-
-    if (!result?.quotes || result.quotes.length === 0) {
+    const result = await yf.chart(mapping.ticker, { period1, period2, interval: "1d" });
+    if (!result?.quotes?.length) {
       return { added: 0, error: `Keine Daten von Yahoo Finance für ${mapping.ticker}` };
     }
 
-    // Get EUR/USD rate if needed (EURUSD=X = USD per 1 EUR, so divide to convert USD→EUR)
-    let eurUsdRate = 1;
+    // EURUSD=X is USD per EUR. Never overwrite historical prices with a guessed rate.
+    let rate = 1;
     if (mapping.needsEurConversion) {
-      eurUsdRate = await fetchEurUsdRate();
+      const fx = await yf.quote("EURUSD=X");
+      const value = fx?.regularMarketPrice;
+      if (value === undefined || !Number.isFinite(value) || value <= 0) {
+        return { added: 0, error: "Kein gültiger EUR/USD-Wechselkurs" };
+      }
+      rate = value;
     }
 
-    let added = 0;
-    for (const q of result.quotes) {
-      if (!q.close || !q.date) continue;
-
-      const priceUsd = q.close / mapping.divisor;
-      const priceEur = mapping.needsEurConversion ? priceUsd / eurUsdRate : priceUsd;
-      const timestamp = new Date(q.date).toISOString();
-
-      await storage.createPricePoint({
-        assetId: asset.id,
-        timestamp,
-        pricePerUnit: Math.round(priceEur * 10000) / 10000,
-        source: "yahoo",
-      });
-      added++;
+    // Only days with a usable close are covered. A missing day is not a deletion.
+    const prices = new Map<string, DailyPrice>();
+    for (const { date, close } of result.quotes) {
+      if (close === null) continue;
+      const timestamp = date.toISOString();
+      const day = timestamp.slice(0, 10);
+      if (day < period1 || day >= period2) continue;
+      const pricePerUnit = Math.round((close / mapping.divisor / rate) * 10000) / 10000;
+      if (!Number.isFinite(close) || !Number.isFinite(pricePerUnit) || pricePerUnit <= 0) {
+        return { added: 0, error: `Ungültiger Schlusskurs für ${mapping.ticker} am ${day}` };
+      }
+      const previous = prices.get(day);
+      if (!previous || previous.timestamp < timestamp) {
+        prices.set(day, { timestamp, pricePerUnit });
+      }
+    }
+    if (!prices.size) {
+      return { added: 0, error: `Keine gültigen Kurse für ${mapping.ticker}` };
     }
 
-    return { added };
-  } catch (err: any) {
-    const message = err?.message || String(err);
-    console.error(`Price fetch failed for ${asset.name} (${asset.symbol}):`, message);
+    return storage.saveYahooPrices(asset, prices);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     return { added: 0, error: `Fehler beim Abrufen: ${message}` };
   }
 }
 
-/**
- * Fetch prices for ALL known_market_asset assets.
- * Called on server start and can be triggered via API.
- */
-export async function fetchAllMarketPrices(): Promise<{ results: { assetName: string; added: number; error?: string }[] }> {
+export async function fetchAllMarketPrices(mode: FetchMode = "incremental") {
   const allAssets = await storage.getAllAssets();
-  const marketAssets = allAssets.filter((a) => a.sourceType === "known_market_asset");
-
-  const results: { assetName: string; added: number; error?: string }[] = [];
-
-  for (const asset of marketAssets) {
-    const result = await fetchPricesForAsset(asset);
+  const results: (FetchResult & { assetName: string })[] = [];
+  for (const asset of allAssets) {
+    if (asset.sourceType !== "known_market_asset") continue;
+    const result = await fetchPricesForAsset(asset, mode);
     results.push({ assetName: asset.name, ...result });
   }
-
   return { results };
 }

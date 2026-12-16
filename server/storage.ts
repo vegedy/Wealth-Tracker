@@ -10,7 +10,7 @@ import {
 } from "../shared/schema";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import Database from "better-sqlite3";
-import { eq, and, gte, lte, asc, desc } from "drizzle-orm";
+import { eq, and, gte, lte, asc, desc, inArray, sql } from "drizzle-orm";
 
 const dbPath = process.env.DB_PATH ?? "data.db";
 const sqlite = new Database(dbPath);
@@ -113,6 +113,8 @@ function now() {
   return new Date().toISOString();
 }
 
+export type DailyPrice = Pick<PricePoint, "timestamp" | "pricePerUnit">;
+
 export interface IStorage {
   // Users (template compat)
   getUser(id: number): Promise<User | undefined>;
@@ -155,6 +157,7 @@ export interface IStorage {
   getLatestPricePoint(assetId: number): Promise<PricePoint | undefined>;
   createPricePoint(pp: InsertPricePoint): Promise<PricePoint>;
   deletePricePoint(id: number): Promise<void>;
+  saveYahooPrices(asset: Asset, prices: ReadonlyMap<string, DailyPrice>): { added: number; updated: number };
 
   // Bulk ops for import/export
   getAllPricePoints(): Promise<PricePoint[]>;
@@ -299,8 +302,45 @@ export class DatabaseStorage implements IStorage {
     db.delete(pricePoints).where(eq(pricePoints.id, id)).run();
   }
 
-  async deletePricePointsByAsset(assetId: number) {
-    db.delete(pricePoints).where(eq(pricePoints.assetId, assetId)).run();
+  saveYahooPrices(asset: Asset, prices: ReadonlyMap<string, DailyPrice>) {
+    return db.transaction(tx => {
+      // The portfolio may have changed while the external request was in flight.
+      const current = tx.select().from(assets).where(eq(assets.id, asset.id)).get();
+      if (current?.sourceType !== "known_market_asset" || current.symbol !== asset.symbol) {
+        throw new Error("Asset wurde während des Kursabrufs geändert oder gelöscht");
+      }
+
+      const day = sql<string>`date(${pricePoints.timestamp})`;
+      const existing = tx.select({
+        id: pricePoints.id, day, timestamp: pricePoints.timestamp, pricePerUnit: pricePoints.pricePerUnit,
+      }).from(pricePoints).where(and(
+        eq(pricePoints.assetId, asset.id),
+        eq(pricePoints.source, "yahoo"),
+        inArray(day, Array.from(prices.keys())),
+      )).all();
+
+      const pending = new Map(prices);
+      let updated = 0;
+      for (const row of existing) {
+        const price = pending.get(row.day);
+        if (!price) {
+          // Collapse historical duplicates only for days we can replace.
+          tx.delete(pricePoints).where(eq(pricePoints.id, row.id)).run();
+          continue;
+        }
+        pending.delete(row.day);
+        if (row.timestamp !== price.timestamp || row.pricePerUnit !== price.pricePerUnit) {
+          tx.update(pricePoints).set(price).where(eq(pricePoints.id, row.id)).run();
+          updated++;
+        }
+      }
+
+      const createdAt = now();
+      pending.forEach(price => {
+        tx.insert(pricePoints).values({ ...price, assetId: asset.id, source: "yahoo", createdAt }).run();
+      });
+      return { added: pending.size, updated };
+    });
   }
 
   // ── Bulk ──
