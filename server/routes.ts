@@ -11,7 +11,6 @@ import {
   computeAssetDistributionInArea,
   computeCategoryDistribution,
   generateDateRange,
-  type AreaTimeSeries,
 } from "./timeseries";
 import { fetchAllMarketPrices, fetchPricesForAsset, getYahooFinance } from "./price-fetcher";
 import type { Asset, Holding, HoldingEntry, PricePoint } from "../shared/schema";
@@ -286,19 +285,9 @@ export async function registerRoutes(
       pricePointsMap.set(pp.assetId, arr);
     }
 
-    const areaSeries: AreaTimeSeries[] = allAreas.map((area) => ({
-      areaId: area.id,
-      areaName: area.name,
-      series: computeAreaTimeSeries(
-        area,
-        holdingsMap.get(area.id) || [],
-        assetsMap,
-        pricePointsMap,
-        entriesMap,
-        dateRange
-      ),
-    }));
-
+    const areaSeries = computeAreaTimeSeries(
+      allAreas, holdingsMap, assetsMap, pricePointsMap, entriesMap, dateRange
+    );
     const totalSeries = computeTotalTimeSeries(areaSeries);
     res.json({ areaSeries, totalSeries });
   });
