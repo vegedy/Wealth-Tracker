@@ -69,44 +69,54 @@ export function isHoldingActiveOnDate(holding: Holding, date: string): boolean {
   return true;
 }
 
-/**
- * Interpolate price at a given date from sorted price points.
- * Returns EUR price per unit.
- */
-export function interpolatePrice(
-  date: string,
-  pricePoints: PricePoint[],
-  isCash: boolean
-): number {
-  if (isCash) return 1.0;
-  if (pricePoints.length === 0) return 0;
-  if (pricePoints.length === 1) return pricePoints[0].pricePerUnit;
+type Price = { time: number; value: number };
 
-  const targetMs = new Date(date + "T12:00:00Z").getTime();
-  const first = pricePoints[0];
-  const last = pricePoints[pricePoints.length - 1];
+function interpolatePrice(target: number, prices: Price[]): number {
+  if (!prices.length) return 0;
+  let left = 0;
+  let right = prices.length - 1;
+  if (target <= prices[left].time) return prices[left].value;
+  if (!Number.isFinite(target) || target >= prices[right].time) return prices[right].value;
 
-  const firstMs = new Date(first.timestamp).getTime();
-  const lastMs = new Date(last.timestamp).getTime();
-
-  // Flat extrapolation outside known range
-  if (targetMs <= firstMs) return first.pricePerUnit;
-  if (targetMs >= lastMs) return last.pricePerUnit;
-
-  // Find the two surrounding points
-  for (let i = 0; i < pricePoints.length - 1; i++) {
-    const t1 = new Date(pricePoints[i].timestamp).getTime();
-    const t2 = new Date(pricePoints[i + 1].timestamp).getTime();
-    if (targetMs >= t1 && targetMs <= t2) {
-      const p1 = pricePoints[i].pricePerUnit;
-      const p2 = pricePoints[i + 1].pricePerUnit;
-      if (t2 === t1) return p1;
-      const ratio = (targetMs - t1) / (t2 - t1);
-      return p1 + (p2 - p1) * ratio;
-    }
+  // Find the first point at or after noon UTC, even for duplicate timestamps.
+  while (right - left > 1) {
+    const mid = Math.floor((left + right) / 2);
+    if (prices[mid].time < target) left = mid;
+    else right = mid;
   }
+  const a = prices[left];
+  const b = prices[right];
+  if (target === b.time) return b.value;
+  const ratio = (target - a.time) / (b.time - a.time);
+  return a.value + (b.value - a.value) * ratio;
+}
 
-  return last.pricePerUnit;
+/** Parse active assets once per calculation and share only the current day's prices. */
+function pricesOn(
+  date: string,
+  pricePointsMap: Map<number, PricePoint[]>,
+  histories = new Map<number, Price[]>()
+) {
+  const target = Date.parse(date + "T12:00:00Z");
+  const daily = new Map<number, number>();
+  return (asset: Asset) => {
+    if (asset.sourceType === "cash") return 1;
+    const cached = daily.get(asset.id);
+    if (cached !== undefined) return cached;
+
+    let prices = histories.get(asset.id);
+    if (!prices) {
+      // SQLite orders text. ISO timestamps with different offsets can sort out of order.
+      prices = (pricePointsMap.get(asset.id) ?? [])
+        .map(p => ({ time: Date.parse(p.timestamp), value: p.pricePerUnit }))
+        .filter(p => Number.isFinite(p.time))
+        .sort((a, b) => a.time - b.time);
+      histories.set(asset.id, prices);
+    }
+    const price = interpolatePrice(target, prices);
+    daily.set(asset.id, price);
+    return price;
+  };
 }
 
 /**
@@ -141,43 +151,36 @@ export function getQuantityOnDate(
   return qty;
 }
 
-/**
- * Compute time series for the total value of one area.
- * Uses HoldingEntries for quantity at each date.
- */
+/** Process all areas together so holdings of the same asset share one daily price. */
 export function computeAreaTimeSeries(
-  area: Area,
-  holdingsInArea: Holding[],
+  areas: Area[],
+  holdingsMap: Map<number, Holding[]>,
   assetsMap: Map<number, Asset>,
   pricePointsMap: Map<number, PricePoint[]>,
-  entriesMap: Map<number, HoldingEntry[]>, // holdingId → entries
+  entriesMap: Map<number, HoldingEntry[]>,
   dateRange: string[]
-): TimeSeriesPoint[] {
-  return dateRange.map((date) => {
-    let totalValue = 0;
-    for (const h of holdingsInArea) {
-      const asset = assetsMap.get(h.assetId);
-      if (!asset) continue;
-      const isCash = asset.sourceType === "cash";
-      const pps = pricePointsMap.get(h.assetId) || [];
-      const entries = entriesMap.get(h.id) || [];
-
-      let quantity: number;
-      if (entries.length > 0) {
-        // New system: sum active entries for this date
-        quantity = getQuantityOnDate(entries, date);
-      } else {
-        // Legacy fallback: use holding's own quantity/validFrom/validTo
-        if (!isHoldingActiveOnDate(h, date)) continue;
-        quantity = h.quantity;
+): AreaTimeSeries[] {
+  const results: AreaTimeSeries[] = areas.map(area => ({
+    areaId: area.id, areaName: area.name, series: [],
+  }));
+  const histories = new Map<number, Price[]>();
+  for (const date of dateRange) {
+    const priceOf = pricesOn(date, pricePointsMap, histories);
+    for (const area of results) {
+      let totalValue = 0;
+      for (const h of holdingsMap.get(area.areaId) ?? []) {
+        const asset = assetsMap.get(h.assetId);
+        if (!asset) continue;
+        const entries = entriesMap.get(h.id);
+        const quantity = entries?.length
+          ? getQuantityOnDate(entries, date)
+          : isHoldingActiveOnDate(h, date) ? h.quantity : 0;
+        if (quantity !== 0) totalValue += quantity * priceOf(asset);
       }
-
-      if (quantity === 0) continue;
-      const pricePerUnit = interpolatePrice(date, pps, isCash);
-      totalValue += quantity * pricePerUnit;
+      area.series.push({ date, value: Math.round(totalValue * 100) / 100 });
     }
-    return { date, value: Math.round(totalValue * 100) / 100 };
-  });
+  }
+  return results;
 }
 
 /**
@@ -210,6 +213,7 @@ export function computeAreaDistribution(
   date: string
 ): AreaDistribution[] {
   const results: AreaDistribution[] = [];
+  const priceOf = pricesOn(date, pricePointsMap);
   let total = 0;
 
   for (const area of areas) {
@@ -218,8 +222,6 @@ export function computeAreaDistribution(
     for (const h of holdingsInArea) {
       const asset = assetsMap.get(h.assetId);
       if (!asset) continue;
-      const isCash = asset.sourceType === "cash";
-      const pps = pricePointsMap.get(h.assetId) || [];
       const entries = entriesMap.get(h.id) || [];
 
       let quantity: number;
@@ -230,7 +232,7 @@ export function computeAreaDistribution(
         quantity = h.quantity;
       }
       if (quantity === 0) continue;
-      const pricePerUnit = interpolatePrice(date, pps, isCash);
+      const pricePerUnit = priceOf(asset);
       areaValue += quantity * pricePerUnit;
     }
     results.push({ areaId: area.id, areaName: area.name, value: Math.round(areaValue * 100) / 100, percent: 0 });
@@ -271,13 +273,12 @@ export function computeCategoryDistribution(
   };
 
   const categoryTotals = new Map<string, number>();
+  const priceOf = pricesOn(date, pricePointsMap);
   let total = 0;
 
   for (const h of holdings) {
     const asset = assetsMap.get(h.assetId);
     if (!asset) continue;
-    const isCash = asset.sourceType === "cash";
-    const pps = pricePointsMap.get(h.assetId) || [];
     const entries = entriesMap.get(h.id) || [];
 
     let quantity: number;
@@ -289,7 +290,7 @@ export function computeCategoryDistribution(
     }
     if (quantity === 0) continue;
 
-    const pricePerUnit = interpolatePrice(date, pps, isCash);
+    const pricePerUnit = priceOf(asset);
     const value = quantity * pricePerUnit;
     const cat = asset.category || "custom";
     categoryTotals.set(cat, (categoryTotals.get(cat) || 0) + value);
@@ -323,13 +324,12 @@ export function computeAssetDistributionInArea(
   date: string
 ): AssetDistribution[] {
   const results: AssetDistribution[] = [];
+  const priceOf = pricesOn(date, pricePointsMap);
   let total = 0;
 
   for (const h of holdingsInArea) {
     const asset = assetsMap.get(h.assetId);
     if (!asset) continue;
-    const isCash = asset.sourceType === "cash";
-    const pps = pricePointsMap.get(h.assetId) || [];
     const entries = entriesMap.get(h.id) || [];
 
     let quantity: number;
@@ -340,7 +340,7 @@ export function computeAssetDistributionInArea(
       quantity = h.quantity;
     }
     if (quantity === 0) continue;
-    const pricePerUnit = interpolatePrice(date, pps, isCash);
+    const pricePerUnit = priceOf(asset);
     const value = quantity * pricePerUnit;
     results.push({ assetId: h.assetId, assetName: asset.name, value: Math.round(value * 100) / 100, percent: 0 });
     total += value;
