@@ -115,6 +115,8 @@ function now() {
 
 export type DailyPrice = Pick<PricePoint, "timestamp" | "pricePerUnit">;
 
+type EntryChange = Pick<InsertHoldingEntry, "validFrom" | "quantity" | "note">;
+
 export interface IStorage {
   // Users (template compat)
   getUser(id: number): Promise<User | undefined>;
@@ -147,9 +149,9 @@ export interface IStorage {
   getEntriesByHolding(holdingId: number): Promise<HoldingEntry[]>;
   getAllHoldingEntries(): Promise<HoldingEntry[]>;
   createHoldingEntry(entry: InsertHoldingEntry): Promise<HoldingEntry>;
-  updateHoldingEntry(id: number, entry: Partial<InsertHoldingEntry>): Promise<HoldingEntry | undefined>;
+  updateHoldingEntry(id: number, entry: Partial<InsertHoldingEntry>): Promise<HoldingEntry | undefined | null>;
   deleteHoldingEntry(id: number): Promise<void>;
-  closeHoldingEntry(id: number, validTo: string): Promise<HoldingEntry | undefined>;
+  changeHoldingEntry(id: number, change: EntryChange): Promise<HoldingEntry | undefined | null>;
 
   // PricePoints
   getPricePointsByAsset(assetId: number): Promise<PricePoint[]>;
@@ -271,15 +273,29 @@ export class DatabaseStorage implements IStorage {
   async updateHoldingEntry(id: number, entry: Partial<InsertHoldingEntry>) {
     const existing = db.select().from(holdingEntries).where(eq(holdingEntries.id, id)).get();
     if (!existing) return undefined;
+    const { validFrom, validTo } = { ...existing, ...entry };
+    if (validTo && validTo < validFrom) return null;
     return db.update(holdingEntries).set(entry).where(eq(holdingEntries.id, id)).returning().get();
   }
   async deleteHoldingEntry(id: number) {
     db.delete(holdingEntries).where(eq(holdingEntries.id, id)).run();
   }
-  async closeHoldingEntry(id: number, validTo: string) {
-    const existing = db.select().from(holdingEntries).where(eq(holdingEntries.id, id)).get();
-    if (!existing) return undefined;
-    return db.update(holdingEntries).set({ validTo }).where(eq(holdingEntries.id, id)).returning().get();
+  // Split only the selected lot. Preserve its original end and all other lots.
+  async changeHoldingEntry(id: number, change: EntryChange) {
+    return db.transaction(tx => {
+      const current = tx.select().from(holdingEntries).where(eq(holdingEntries.id, id)).get();
+      if (!current) return undefined;
+      const { validFrom } = change;
+      if (validFrom <= current.validFrom || (current.validTo && validFrom > current.validTo)) return null;
+
+      const previous = new Date(validFrom);
+      previous.setUTCDate(previous.getUTCDate() - 1);
+      const validTo = previous.toISOString().slice(0, 10);
+      tx.update(holdingEntries).set({ validTo }).where(eq(holdingEntries.id, id)).run();
+      return tx.insert(holdingEntries).values({
+        ...change, holdingId: current.holdingId, validTo: current.validTo, createdAt: now(),
+      }).returning().get();
+    });
   }
 
   // ── PricePoints ──
@@ -379,12 +395,20 @@ export class DatabaseStorage implements IStorage {
         const row = tx.insert(assets).values({ ...asset, createdAt: ts, updatedAt: ts }).returning().get();
         if (id !== undefined) assetIds.set(id, row.id);
       }
+      const withHistory = new Set(data.holdingEntries.map(e => e.holdingId));
       for (const { id, areaId, assetId, ...holding } of data.holdings) {
         const row = tx.insert(holdings).values({
           ...holding, areaId: lookup(areaIds, areaId), assetId: lookup(assetIds, assetId),
           createdAt: ts, updatedAt: ts,
         }).returning().get();
         if (id !== undefined) holdingIds.set(id, row.id);
+        // Apply the startup migration immediately, before the first purchase can hide the legacy quantity.
+        if (row.quantity && (id === undefined || !withHistory.has(id))) {
+          tx.insert(holdingEntries).values({
+            holdingId: row.id, quantity: row.quantity, validFrom: row.validFrom, validTo: row.validTo,
+            note: "Migriert aus Legacy-Daten", createdAt: ts,
+          }).run();
+        }
       }
       for (const { id, holdingId, ...entry } of data.holdingEntries) {
         tx.insert(holdingEntries).values({

@@ -1,4 +1,5 @@
-import type { Express } from "express";
+import { checkPeriod, entryFields } from "../shared/holding-entry";
+import type { Express, Request, Response } from "express";
 import { createServer, type Server } from "http";
 import { importMode, importSchema, importError } from "../shared/import-schema";
 import { storage } from "./storage";
@@ -195,48 +196,39 @@ export async function registerRoutes(
     res.json(data);
   });
 
-  /** POST /api/holding-entries — create new entry, auto-closes any open entry */
+  const newEntry = entryFields.superRefine(checkPeriod);
+  const changeEntry = entryFields.pick({ validFrom: true, quantity: true, note: true });
+  const editEntry = entryFields.omit({ holdingId: true }).partial();
+  const closeEntry = entryFields.pick({ validTo: true }).refine(e => !!e.validTo);
+
+  // Each POST adds an independent lot, just like seed and import.
   app.post("/api/holding-entries", async (req, res) => {
-    const { holdingId, validFrom } = req.body;
+    const input = newEntry.safeParse(req.body);
+    if (!input.success) return res.status(400).json({ message: "Ungültige Menge oder Laufzeit" });
+    if (!await storage.getHolding(input.data.holdingId)) return res.status(404).json({ message: "Holding not found" });
+    res.status(201).json(await storage.createHoldingEntry(input.data));
+  });
 
-    // Auto-close the currently open entry (validTo = null) for this holding.
-    // "Open" means validTo IS NULL and validFrom < new entry's validFrom.
-    // We set its validTo to one day before the new entry's validFrom.
-    if (holdingId && validFrom) {
-      const existingEntries = await storage.getEntriesByHolding(Number(holdingId));
-      // Find the open entry with the latest validFrom (the "current" one)
-      const openEntries = existingEntries.filter(e => !e.validTo && e.validFrom < validFrom);
-      const openEntry = openEntries.length > 0
-        ? openEntries.reduce((latest, e) => e.validFrom > latest.validFrom ? e : latest)
-        : null;
-      if (openEntry) {
-        // Calculate day before new entry's validFrom
-        const newFromDate = new Date(validFrom + "T00:00:00Z");
-        newFromDate.setUTCDate(newFromDate.getUTCDate() - 1);
-        const dayBefore = newFromDate.toISOString().slice(0, 10);
-        await storage.closeHoldingEntry(openEntry.id, dayBefore);
-      }
-    }
-
-    const entry = await storage.createHoldingEntry(req.body);
+  app.post("/api/holding-entries/:id/change", async (req, res) => {
+    const input = changeEntry.safeParse(req.body);
+    if (!input.success) return res.status(400).json({ message: "Ungültige Menge oder Stichtag" });
+    const entry = await storage.changeHoldingEntry(Number(req.params.id), input.data);
+    if (entry === null) return res.status(400).json({ message: "Stichtag muss nach Beginn und innerhalb der Laufzeit liegen" });
+    if (!entry) return res.status(404).json({ message: "Entry not found" });
     res.status(201).json(entry);
   });
 
-  /** PATCH /api/holding-entries/:id — update entry (quantity, dates, note) */
-  app.patch("/api/holding-entries/:id", async (req, res) => {
-    const entry = await storage.updateHoldingEntry(Number(req.params.id), req.body);
+  async function correctEntry(req: Request, res: Response) {
+    const schema = req.method === "PATCH" ? editEntry : closeEntry;
+    const input = schema.safeParse(req.body);
+    if (!input.success || !Object.keys(input.data).length) return res.status(400).json({ message: "Ungültige Korrektur" });
+    const entry = await storage.updateHoldingEntry(Number(req.params.id), input.data);
+    if (entry === null) return res.status(400).json({ message: "Ende liegt vor dem Beginn" });
     if (!entry) return res.status(404).json({ message: "Entry not found" });
     res.json(entry);
-  });
-
-  /** POST /api/holding-entries/:id/close — set validTo on an entry */
-  app.post("/api/holding-entries/:id/close", async (req, res) => {
-    const { validTo } = req.body;
-    if (!validTo) return res.status(400).json({ message: "validTo ist erforderlich" });
-    const entry = await storage.closeHoldingEntry(Number(req.params.id), validTo);
-    if (!entry) return res.status(404).json({ message: "Entry not found" });
-    res.json(entry);
-  });
+  }
+  app.patch("/api/holding-entries/:id", correctEntry);
+  app.post("/api/holding-entries/:id/close", correctEntry);
 
   /** DELETE /api/holding-entries/:id */
   app.delete("/api/holding-entries/:id", async (req, res) => {

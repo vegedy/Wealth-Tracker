@@ -26,7 +26,10 @@
  * All values are in EUR.
  */
 
+import { isEntryActiveOnDate } from "../shared/holding-entry";
 import type { Area, Asset, Holding, HoldingEntry, PricePoint } from "../shared/schema";
+
+export { isEntryActiveOnDate };
 
 export interface TimeSeriesPoint {
   date: string; // YYYY-MM-DD
@@ -51,16 +54,6 @@ export interface AreaDistribution {
   areaName: string;
   value: number; // EUR
   percent: number;
-}
-
-/**
- * Check if a HoldingEntry is active on a given date.
- */
-export function isEntryActiveOnDate(entry: HoldingEntry, date: string): boolean {
-  if (!entry.validFrom || entry.validFrom === "") return true; // legacy compat
-  if (date < entry.validFrom) return false;
-  if (entry.validTo && entry.validTo !== "" && date > entry.validTo) return false;
-  return true;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { checkPeriod, entryFields } from "./holding-entry";
 import { z } from "zod";
 
 export const importMode = z.enum(["replace", "append"]).default("replace");
@@ -43,20 +44,12 @@ const asset = z.object({
 });
 
 const period = { validFrom: date.or(z.literal("")), validTo: date.nullish() };
-function checkPeriod(row: { validFrom: string; validTo?: string | null }, ctx: z.RefinementCtx) {
-  if (row.validTo && row.validTo < row.validFrom) {
-    ctx.addIssue({ code: "custom", path: ["validTo"], message: "Ende liegt vor dem Beginn" });
-  }
-}
-
 const holding = z.object({
   ...entity, ...period, areaId: id, assetId: id,
   unit: name.default("Stück"), quantity: amount, validFrom: period.validFrom.default(""),
 }).strict();
 
-const entry = z.object({
-  ...record, ...period, holdingId: id, quantity: amount, note: z.string().nullish(),
-}).strict().superRefine(checkPeriod);
+const entry = entryFields.extend({ ...record, ...period }).superRefine(checkPeriod);
 
 const price = z.object({
   ...record, assetId: id, timestamp, pricePerUnit: amount,

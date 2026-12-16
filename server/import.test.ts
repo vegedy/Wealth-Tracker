@@ -133,6 +133,15 @@ test("accepts v1 exports without entries and preserves snake_case zero prices", 
   assert.equal(result.status, 200, await result.text());
   const data = await snapshot();
   assert.equal(data.holdings[0].quantity, 4);
+  const purchase = await fetch(base + "/api/holding-entries", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ holdingId: data.holdings[0].id, quantity: 2, validFrom: "2025-03-01" }),
+  });
+  assert.equal(purchase.status, 201);
+  const { getQuantityOnDate } = await import("./timeseries");
+  const history = (await snapshot()).holdingEntries;
+  assert.equal(getQuantityOnDate(history, "2025-02-28"), 4);
+  assert.equal(getQuantityOnDate(history, "2025-03-01"), 6);
   assert.equal(data.pricePoints[0].pricePerUnit, 0);
 });
 
