@@ -20,6 +20,7 @@ import {
 import {
   PieChart, Pie, Cell, Tooltip as RechartsTooltip, ResponsiveContainer, Legend
 } from "recharts";
+import { isEntryActiveOnDate } from "@shared/holding-entry";
 import type { Area, Asset, Holding, HoldingEntry } from "@shared/schema";
 
 const CHART_COLORS = [
@@ -723,6 +724,16 @@ function HoldingCard({
     enabled: expanded,
   });
 
+  const [split, setSplit] = useState(false);
+
+  function refreshHistory() {
+    queryClient.invalidateQueries({ queryKey: ["/api/holding-entries/holding", holding.id] });
+    queryClient.invalidateQueries({ queryKey: ["/api/timeseries"] });
+    queryClient.invalidateQueries({
+      predicate: ({ queryKey }) => String(queryKey[0]).startsWith("/api/distribution/"),
+    });
+  }
+
   const createEntryMutation = useMutation({
     mutationFn: async () => {
       await apiRequest("POST", "/api/holding-entries", {
@@ -733,10 +744,9 @@ function HoldingCard({
         note: newNote || null,
       });
     },
+    onError: () => toast({ title: "Änderung fehlgeschlagen", variant: "destructive" }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/holding-entries/holding", holding.id] });
-      queryClient.invalidateQueries({ queryKey: ["/api/timeseries"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/distribution"] });
+      refreshHistory();
       setNewQty(""); setNewFrom(today()); setNewTo(""); setNewNote("");
       setShowAddEntry(false);
       toast({ title: "Eintrag hinzugefügt" });
@@ -745,16 +755,16 @@ function HoldingCard({
 
   const updateEntryMutation = useMutation({
     mutationFn: async (id: number) => {
-      await apiRequest("PATCH", `/api/holding-entries/${id}`, {
-        quantity: Number(editQty),
-        validFrom: editFrom,
-        validTo: editTo || null,
-        note: editNote || null,
-      });
+      const data = { quantity: Number(editQty), validFrom: editFrom, note: editNote || null };
+      if (split) {
+        await apiRequest("POST", `/api/holding-entries/${id}/change`, data);
+      } else {
+        await apiRequest("PATCH", `/api/holding-entries/${id}`, { ...data, validTo: editTo || null });
+      }
     },
+    onError: () => toast({ title: "Änderung fehlgeschlagen", variant: "destructive" }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/holding-entries/holding", holding.id] });
-      queryClient.invalidateQueries({ queryKey: ["/api/timeseries"] });
+      refreshHistory();
       setEditingId(null);
       toast({ title: "Eintrag aktualisiert" });
     },
@@ -764,9 +774,9 @@ function HoldingCard({
     mutationFn: async ({ id, validTo }: { id: number; validTo: string }) => {
       await apiRequest("POST", `/api/holding-entries/${id}/close`, { validTo });
     },
+    onError: () => toast({ title: "Änderung fehlgeschlagen", variant: "destructive" }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/holding-entries/holding", holding.id] });
-      queryClient.invalidateQueries({ queryKey: ["/api/timeseries"] });
+      refreshHistory();
       setCloseDialogId(null);
       toast({ title: "Eintrag geschlossen" });
     },
@@ -776,23 +786,25 @@ function HoldingCard({
     mutationFn: async (id: number) => {
       await apiRequest("DELETE", `/api/holding-entries/${id}`);
     },
+    onError: () => toast({ title: "Änderung fehlgeschlagen", variant: "destructive" }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/holding-entries/holding", holding.id] });
-      queryClient.invalidateQueries({ queryKey: ["/api/timeseries"] });
+      refreshHistory();
       toast({ title: "Eintrag gelöscht" });
     },
   });
 
-  function startEdit(entry: HoldingEntry) {
+  function startEdit(entry: HoldingEntry, changeFromDate = false) {
+    setSplit(changeFromDate);
     setEditingId(entry.id);
     setEditQty(String(entry.quantity));
-    setEditFrom(entry.validFrom);
+    setEditFrom(changeFromDate ? today() : entry.validFrom);
     setEditTo(entry.validTo || "");
-    setEditNote(entry.note || "");
+    setEditNote(changeFromDate ? "" : entry.note || "");
   }
 
   // Summary: active entries
-  const activeEntries = entries?.filter(e => !e.validTo || e.validTo >= today()) || [];
+  const date = today();
+  const activeEntries = entries?.filter(e => isEntryActiveOnDate(e, date)) || [];
   const totalActiveQty = activeEntries.reduce((s, e) => s + e.quantity, 0);
 
   return (
@@ -861,15 +873,20 @@ function HoldingCard({
             {/* Add entry form */}
             {showAddEntry && (
               <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2 mb-2">
-                <p className="text-xs font-medium text-muted-foreground">Neuer Eintrag</p>
+                <p className="text-xs font-medium text-muted-foreground">Erstkauf oder Zukauf</p>
+                <p className="text-xs text-muted-foreground">
+                  Alle gültigen Teilbestände werden addiert. Gib nur die zusätzliche Menge ein.
+                  Für einen Teilverkauf wähle beim betroffenen Eintrag „Bestand ändern“, für Eingabefehler den Stift.
+                  Der letzte Gültigkeitstag zählt mit.
+                </p>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <Label className="text-xs text-muted-foreground">Menge</Label>
+                    <Label className="text-xs text-muted-foreground">Zusätzliche Menge</Label>
                     <Input type="number" step="any" placeholder="0" value={newQty} onChange={e => setNewQty(e.target.value)} className="h-8 text-sm" data-testid="input-entry-qty" />
                   </div>
                   <div>
                     <Label className="text-xs text-muted-foreground">Notiz (optional)</Label>
-                    <Input placeholder="z.B. Kauf, Verkauf" value={newNote} onChange={e => setNewNote(e.target.value)} className="h-8 text-sm" data-testid="input-entry-note" />
+                    <Input placeholder="z. B. Zukauf" value={newNote} onChange={e => setNewNote(e.target.value)} className="h-8 text-sm" data-testid="input-entry-note" />
                   </div>
                   <div>
                     <Label className="text-xs text-muted-foreground">Gültig ab</Label>
@@ -882,7 +899,7 @@ function HoldingCard({
                 </div>
                 <div className="flex gap-2 justify-end">
                   <Button variant="ghost" size="sm" className="h-7" onClick={() => setShowAddEntry(false)}>Abbrechen</Button>
-                  <Button size="sm" className="h-7" onClick={() => createEntryMutation.mutate()} disabled={!newQty || !newFrom || createEntryMutation.isPending}>
+                  <Button size="sm" className="h-7" onClick={() => createEntryMutation.mutate()} disabled={!newQty || Number(newQty) < 0 || !newFrom || (!!newTo && newTo < newFrom) || createEntryMutation.isPending}>
                     <Check className="h-3.5 w-3.5 mr-1" /> Hinzufügen
                   </Button>
                 </div>
@@ -895,15 +912,23 @@ function HoldingCard({
             ) : entries && entries.length > 0 ? (
               <div className="space-y-1.5">
                 {entries.map(entry => {
-                  const isActive = !entry.validTo || entry.validTo >= today();
+                  const isActive = isEntryActiveOnDate(entry, date);
                   const isEditing = editingId === entry.id;
 
                   if (isEditing) {
+                    const invalidDate = split
+                      ? editFrom <= entry.validFrom || (!!entry.validTo && editFrom > entry.validTo)
+                      : (!!editTo && editTo < editFrom);
                     return (
                       <div key={entry.id} className="rounded-md border border-primary/40 bg-muted/40 p-2.5 space-y-2">
+                        <p className="text-xs text-muted-foreground">
+                          {split
+                            ? `Teilverkäufe und Änderungen ab Stichtag: Gib die Restmenge dieses Teilbestands (${entry.quantity} ${holding.unit}) ein. Das bisherige Enddatum bleibt erhalten.`
+                            : "Korrektur für den gesamten Zeitraum dieses Teilbestands. Andere Einträge bleiben unverändert."}
+                        </p>
                         <div className="grid grid-cols-2 gap-2">
                           <div>
-                            <Label className="text-xs text-muted-foreground">Menge</Label>
+                            <Label className="text-xs text-muted-foreground">{split ? "Restmenge" : "Teilmenge"}</Label>
                             <Input type="number" step="any" value={editQty} onChange={e => setEditQty(e.target.value)} className="h-7 text-sm" data-testid={`input-edit-qty-${entry.id}`} />
                           </div>
                           <div>
@@ -916,12 +941,15 @@ function HoldingCard({
                           </div>
                           <div>
                             <Label className="text-xs text-muted-foreground">Gültig bis</Label>
-                            <Input type="date" value={editTo} onChange={e => setEditTo(e.target.value)} className="h-7 text-sm" />
+                            <Input type="date" disabled={split} value={editTo} onChange={e => setEditTo(e.target.value)} className="h-7 text-sm" />
                           </div>
                         </div>
+                        {invalidDate && <p className="text-xs text-destructive">
+                          {split ? `Wähle einen Tag nach dem Beginn (${formatDate(entry.validFrom)}) innerhalb der Laufzeit. Für Änderungen am Starttag nutze die Korrektur.` : "Das Ende liegt vor dem Beginn."}
+                        </p>}
                         <div className="flex gap-2 justify-end">
                           <Button variant="ghost" size="sm" className="h-7" onClick={() => setEditingId(null)}><X className="h-3.5 w-3.5" /></Button>
-                          <Button size="sm" className="h-7" onClick={() => updateEntryMutation.mutate(entry.id)} disabled={updateEntryMutation.isPending}>
+                          <Button size="sm" className="h-7" onClick={() => updateEntryMutation.mutate(entry.id)} disabled={!editQty || Number(editQty) < 0 || !editFrom || invalidDate || updateEntryMutation.isPending}>
                             <Check className="h-3.5 w-3.5 mr-1" /> Speichern
                           </Button>
                         </div>
@@ -930,13 +958,13 @@ function HoldingCard({
                   }
 
                   return (
-                    <div key={entry.id} className={`flex items-center gap-2 rounded-md px-2.5 py-2 text-sm border ${isActive ? "border-green-500/20 bg-green-500/5" : "border-border/40 bg-muted/20 opacity-70"}`} data-testid={`row-entry-${entry.id}`}>
+                    <div key={entry.id} className={`flex flex-wrap items-center gap-2 rounded-md px-2.5 py-2 text-sm border ${isActive ? "border-green-500/20 bg-green-500/5" : "border-border/40 bg-muted/20 opacity-70"}`} data-testid={`row-entry-${entry.id}`}>
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-medium tabular-nums">{entry.quantity} {holding.unit}</span>
                           {isActive
                             ? <Badge variant="outline" className="text-xs text-green-600 dark:text-green-400 border-green-500/40">aktiv</Badge>
-                            : <Badge variant="outline" className="text-xs text-muted-foreground">abgeschlossen</Badge>
+                            : <Badge variant="outline" className="text-xs text-muted-foreground">{entry.validFrom > date ? "geplant" : "abgeschlossen"}</Badge>
                           }
                           {entry.note && <span className="text-xs text-muted-foreground truncate">{entry.note}</span>}
                         </div>
@@ -959,9 +987,13 @@ function HoldingCard({
                             <XCircle className="h-3.5 w-3.5 text-muted-foreground hover:text-foreground" />
                           </Button>
                         )}
+                        <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => startEdit(entry, true)}>
+                          Bestand ändern
+                        </Button>
                         {/* Edit */}
                         <Button
                           variant="ghost" size="icon" className="h-7 w-7"
+                          title="Teilbestand korrigieren"
                           onClick={() => startEdit(entry)}
                           data-testid={`button-edit-entry-${entry.id}`}
                         >
@@ -1004,7 +1036,7 @@ function HoldingCard({
             <Button variant="ghost" onClick={() => setCloseDialogId(null)}>Abbrechen</Button>
             <Button
               onClick={() => closeDialogId !== null && closeEntryMutation.mutate({ id: closeDialogId, validTo: closeDate })}
-              disabled={closeEntryMutation.isPending}
+              disabled={!closeDate || closeDate < (entries?.find(e => e.id === closeDialogId)?.validFrom || "") || closeEntryMutation.isPending}
             >
               Schließen
             </Button>

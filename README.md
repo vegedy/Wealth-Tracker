@@ -5,7 +5,7 @@ Vollständige Web-Applikation zum Tracken des persönlichen Vermögens in **EUR*
 ## Features
 
 - **Bereiche & Holdings**: Erstelle Bereiche und ordne ihnen Assets mit Mengen und Einheiten zu
-- **Holding-Gültigkeit**: Jedes Holding hat ein Startdatum (Pflicht) und optionales Enddatum — nur im gültigen Zeitraum fließt es in die Berechnung ein
+- **Mengenhistorie**: Der Bestand ist die Summe aller am jeweiligen Tag gültigen Teilbestände.
 - **Asset-Typen**: Aktien, ETFs, Krypto, Edelmetalle, Cash und benutzerdefinierte Assets
 - **Drei Bewertungs-Modi**:
   - `known_market_asset`: Automatische Marktpreise über Yahoo Finance API
@@ -41,21 +41,20 @@ Vollständige Web-Applikation zum Tracken des persönlichen Vermögens in **EUR*
 - `sourceType` (known_market_asset / custom_manual / cash)
 - `metadata` (JSON, z.B. ISIN)
 
-### Holding (konkrete Position)
-- `id`, `areaId`, `assetId`, `quantity`, `unit`
-- `validFrom` (YYYY-MM-DD, Pflicht) — ab wann das Holding aktiv ist
-- `validTo` (YYYY-MM-DD, optional) — bis wann das Holding aktiv war (null = noch gehalten)
+### Holding und HoldingEntry
+
+Ein Holding verbindet Bereich, Asset und Einheit. Jeder Eintrag in der Mengenhistorie beschreibt einen Teilbestand mit Menge, Startdatum und optionalem Enddatum. Beide Tage zählen mit.
 
 ### PricePoint (Preiszeitreihe)
 - `id`, `assetId`, `timestamp`, `pricePerUnit` (EUR), `source` (yahoo/manual)
 
-## Holding-Gültigkeit
+## Mengenhistorie
 
-Holdings haben einen definierten Gültigkeitszeitraum:
-- **validFrom** (Pflicht): Das Datum, ab dem das Holding in Berechnungen einfließt
-- **validTo** (optional): Das Datum, bis zu dem das Holding aktiv ist. Ist kein Enddatum gesetzt, gilt es als "noch gehalten"
-- In der Zeitreihenberechnung wird für jeden Tag geprüft: `date >= validFrom AND (validTo IS NULL OR date <= validTo)`
-- Legacy-Holdings ohne Startdatum werden als "immer aktiv" behandelt (Abwärtskompatibilität)
+- **Zukauf** legt einen zusätzlichen Teilbestand an. 100 g Gold ab 1. Juni und weitere 100 g ab 15. August ergeben ab dem 15. August 200 g. Auch gleichzeitige und rückdatierte Käufe werden addiert.
+- **Bestand ändern** setzt die Restmenge eines ausgewählten Teilbestands ab einem Stichtag nach dessen Beginn. Bei einem Verkauf von 30 g aus dem zweiten Kauf gibst du 70 g ein. Insgesamt bleiben 170 g. Der bisherige Eintrag endet am Vortag, die Restmenge übernimmt sein Enddatum. Beide Änderungen erfolgen in einer Transaktion.
+- **Korrigieren** (Stift) berichtigt den ausgewählten Eintrag für seinen gesamten Zeitraum, auch am Starttag. **Schließen** legt den letzten gültigen Tag fest.
+
+Bestehende Zeiträume bleiben erhalten. Import und Beispieldaten verwenden dieselbe Summenregel. Alte Bestände ohne Historie werden beim Import als eigener Eintrag übernommen.
 
 ## Yahoo Finance Integration
 
@@ -164,9 +163,14 @@ Manuelle Preishistorie für 6 Monate (Oktober 2025 – März 2026) + automatisch
 - `GET/PATCH/DELETE /api/areas/:id`
 - `GET/POST /api/assets` — Assets
 - `GET/PATCH/DELETE /api/assets/:id`
-- `GET/POST /api/holdings` — Holdings (mit validFrom/validTo)
+- `GET/POST /api/holdings` — Holdings (Bereich, Asset, Einheit)
 - `GET/PATCH/DELETE /api/holdings/:id`
 - `GET /api/holdings/area/:areaId` — Holdings eines Bereichs
+- `GET /api/holding-entries/holding/:holdingId` — Mengenhistorie
+- `POST /api/holding-entries` — zusätzlicher Teilbestand, schließt keine anderen Einträge mehr
+- `POST /api/holding-entries/:id/change` — Restmenge ab Stichtag (`quantity`, `validFrom`, optional `note`)
+- `PATCH/DELETE /api/holding-entries/:id` — Eintrag korrigieren oder löschen
+- `POST /api/holding-entries/:id/close` — Enddatum setzen (`validTo`)
 - `GET /api/price-points/asset/:assetId` — Preispunkte
 - `POST /api/price-points` — Neuen Preispunkt anlegen
 - `DELETE /api/price-points/:id`
