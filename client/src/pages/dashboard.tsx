@@ -1,5 +1,6 @@
 import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { buildPortfolioChart, type PortfolioSeries } from "@/lib/portfolio-chart";
 import { apiRequest } from "@/lib/queryClient";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -61,10 +62,7 @@ export default function Dashboard() {
   const [timeRange, setTimeRange] = useState<TimeRange>("6m");
   const { from, to } = useMemo(() => getDateRange(timeRange), [timeRange]);
 
-  const { data: tsData, isLoading: tsLoading } = useQuery<{
-    areaSeries: { areaId: number; areaName: string; series: { date: string; value: number }[] }[];
-    totalSeries: { date: string; value: number }[];
-  }>({
+  const { data: tsData, isLoading: tsLoading } = useQuery<PortfolioSeries>({
     queryKey: ["/api/timeseries", `?from=${from}&to=${to}`],
     queryFn: async () => {
       const res = await apiRequest("GET", `/api/timeseries?from=${from}&to=${to}`);
@@ -94,26 +92,7 @@ export default function Dashboard() {
   const change = totalNow - totalStart;
   const changePct = totalStart > 0 ? (change / totalStart) * 100 : 0;
 
-  // Prepare line chart data: merge all areas + total into a single dataset keyed by date
-  const lineData = useMemo(() => {
-    if (!tsData) return [];
-    const map = new Map<string, Record<string, number>>();
-    for (const pt of tsData.totalSeries) {
-      const entry = map.get(pt.date) || { date: pt.date as any };
-      entry["Gesamt"] = pt.value;
-      map.set(pt.date, entry);
-    }
-    for (const as of tsData.areaSeries) {
-      for (const pt of as.series) {
-        const entry = map.get(pt.date) || { date: pt.date as any };
-        entry[as.areaName] = pt.value;
-        map.set(pt.date, entry);
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => (a.date as string).localeCompare(b.date as string));
-  }, [tsData]);
-
-  const areaNames = tsData?.areaSeries?.map((a) => a.areaName) ?? [];
+  const { rows: lineData, lines } = useMemo(() => buildPortfolioChart(tsData), [tsData]);
 
   // Downsample for performance: max ~120 points
   const sampledLineData = useMemo(() => {
@@ -234,16 +213,17 @@ export default function Dashboard() {
                   }}
                   labelStyle={{ color: "hsl(var(--popover-foreground))", fontWeight: 600 }}
                   itemStyle={{ color: "hsl(var(--popover-foreground))" }}
-                  formatter={(value: number) => [formatEur(value), undefined]}
+                  formatter={formatEur}
                   labelFormatter={(label) => new Date(label).toLocaleDateString("de-DE")}
                 />
                 <Legend />
-                <Line type="monotone" dataKey="Gesamt" stroke="hsl(var(--foreground))" strokeWidth={2.5} dot={false} />
-                {areaNames.map((name, i) => (
+                <Line type="monotone" dataKey="total" name="Gesamt" stroke="hsl(var(--foreground))" strokeWidth={2.5} dot={false} />
+                {lines.map(({ key, label }, i) => (
                   <Line
-                    key={name}
+                    key={key}
                     type="monotone"
-                    dataKey={name}
+                    dataKey={key}
+                    name={label}
                     stroke={CHART_COLORS[i % CHART_COLORS.length]}
                     strokeWidth={1.5}
                     dot={false}
