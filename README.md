@@ -76,7 +76,11 @@ Preise werden automatisch über die Yahoo Finance API abgerufen:
 
 Beim ersten Abruf werden bis zu 365 Tage historische Tagesdaten geladen. Danach werden nur neue Tage nachgeholt.
 
-Ein vollständiger Neuabruf (`refetch-all`) prüft die letzten 365 Tage erneut. Pro Asset aktualisiert der Server nur Yahoo-Kurse für UTC-Tage, für die ein gültiger Schlusskurs vorliegt. Manuelle Preise, ältere Kurse und Tage ohne neuen Kurs bleiben erhalten. Bei einem Fehler bleiben alle Kurse des betroffenen Assets unverändert. Der Abruf der übrigen Assets läuft weiter.
+Für USD-Preise teilt der Server den Schlusskurs durch den EUR/USD-Schlusskurs (`EURUSD=X`, USD je EUR) desselben Tages. Der Handelstag des Wechselkurses richtet sich nach der von Yahoo gemeldeten Börsenzeitzone. Fehlt diese Angabe, gilt UTC. Bei 120 USD und Tageskursen von 1,20 bzw. 1,00 ergeben sich 100 EUR bzw. 120 EUR.
+
+Fehlt für einen Tag ein gültiger Wechselkurs, etwa am Wochenende bei Kryptowährungen, überspringt der Server diesen Tag. Er übernimmt weder den heutigen Kurs noch einen Kurs von einem Nachbartag. Vorhandene Preise bleiben erhalten. Die API nennt die betroffenen Tage je Asset in `missingFxDays` (YYYY-MM-DD). Der Tab „Preise“ zeigt sie nach einem manuellen Abruf an, beim Serverstart erscheinen sie im Log. Die Diagramme interpolieren weiterhin zwischen gespeicherten Preispunkten.
+
+Mit „Letzte 365 Tage neu laden“ können auch ältere USD-Umrechnungen korrigiert und Lücken bei später verfügbaren Wechselkursen gefüllt werden. Ein vollständiger Neuabruf (`refetch-all`) prüft die letzten 365 Tage erneut. Pro Asset aktualisiert der Server nur Yahoo-Kurse für UTC-Tage, für die ein gültiger Schlusskurs vorliegt. Manuelle Preise, ältere Kurse und Tage ohne neuen Kurs bleiben erhalten. Bei einem Fehler bleiben alle Kurse des betroffenen Assets unverändert. Der Abruf der übrigen Assets läuft weiter.
 
 ## Interpolationslogik
 

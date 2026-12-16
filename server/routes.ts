@@ -30,6 +30,9 @@ export async function registerRoutes(
       if (fetched.length > 0) {
         console.log(`✓ Market prices updated: ${fetched.map((x) => `${x.assetName} (+${x.added})`).join(", ")}`);
       }
+      for (const { assetName, missingFxDays } of r.results) {
+        if (missingFxDays) console.warn(`${assetName}: EUR/USD fehlt für ${missingFxDays.join(", ")}`);
+      }
       const errors = r.results.filter((x) => x.error);
       if (errors.length > 0) {
         console.warn(`⚠ Price fetch errors: ${errors.map((x) => `${x.assetName}: ${x.error}`).join(", ")}`);

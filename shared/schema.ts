@@ -106,6 +106,13 @@ export type InsertPricePoint = z.infer<typeof insertPricePointSchema>;
 export type PricePoint = typeof pricePoints.$inferSelect;
 
 // ── Shared types for frontend ──────────────────────────────────────
+export interface PriceFetchResult {
+  added: number;
+  updated?: number;
+  error?: string;
+  missingFxDays?: string[];
+}
+
 export type SourceType = "known_market_asset" | "custom_manual" | "cash";
 export type AssetCategory = "stock" | "etf" | "crypto" | "metal" | "cash" | "custom";
 
